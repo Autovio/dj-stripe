@@ -1,7 +1,7 @@
 import stripe_sub5 as stripe
 from django.db import models
 
-from djstripe.utils import get_friendly_currency_amount
+from djstripe.utils import get_friendly_currency_amount, get_id_from_stripe_data
 
 from .. import enums
 from ..fields import (
@@ -252,6 +252,42 @@ class Transfer(StripeModel):
             return f"{amount} Partially Reversed"
         # No Reversal
         return f"{amount}"
+
+    @classmethod
+    def _find_owner_account(cls, data, api_key=djstripe_settings.STRIPE_SECRET_KEY):
+        """
+        A transfer is never owned by its destination.
+
+        The owner is normally the account the transfer was fetched with. But a
+        transfer can also be fetched through its destination account, e.g. as the
+        ``source_transfer`` of the payment (``py_...``) it created there. Storing
+        the destination as owner sends every later request for the transfer
+        (updates, reversals) to the wrong account.
+
+        So when the destination would be the owner, keep the owner already
+        stored for this transfer (e.g. a transfer created on another connected
+        account), else use the owner of the API key (the platform).
+        """
+        from .account import Account
+
+        owner = super()._find_owner_account(data, api_key=api_key)
+        destination = get_id_from_stripe_data(data.get("destination")) if data else None
+        if owner is None or not destination or owner.id != destination:
+            return owner
+
+        stored = (
+            cls.objects.filter(id=data.get("id"))
+            .select_related("djstripe_owner_account")
+            .first()
+        )
+        if (
+            stored is not None
+            and stored.djstripe_owner_account
+            and stored.djstripe_owner_account.id != destination
+        ):
+            return stored.djstripe_owner_account
+
+        return Account.get_or_retrieve_for_api_key(api_key)
 
     def _attach_objects_post_save_hook(
         self,

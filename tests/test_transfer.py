@@ -7,12 +7,16 @@ from unittest.mock import patch
 import pytest
 from django.test.testcases import TestCase
 
-from djstripe.models import Transfer
+import stripe_sub5
+from djstripe.models import Account, Transfer
 
 from . import (
     FAKE_BALANCE_TRANSACTION_II,
+    FAKE_CUSTOM_ACCOUNT,
+    FAKE_PLATFORM_ACCOUNT,
     FAKE_STANDARD_ACCOUNT,
     FAKE_TRANSFER,
+    AccountDict,
     AssertStripeFksMixin,
 )
 
@@ -166,3 +170,91 @@ class TestTransfer(AssertStripeFksMixin, TestCase):
             f"{transfer._get_base_stripe_dashboard_url()}"
             f"connect/{transfer.stripe_dashboard_item_name}/{transfer.id}"
         )
+
+
+class TestTransferOwnerAccount:
+    """
+    A transfer is never owned by its destination, even when it is fetched
+    through it (e.g. as the source_transfer of the payment it created there).
+    """
+
+    @pytest.fixture
+    def platform_account(self):
+        return Account.objects.get(id=FAKE_PLATFORM_ACCOUNT["id"])
+
+    @pytest.fixture
+    def destination_account(self):
+        return FAKE_CUSTOM_ACCOUNT.create()
+
+    @pytest.fixture
+    def paying_account(self):
+        data = AccountDict(deepcopy(FAKE_CUSTOM_ACCOUNT))
+        data["id"] = "acct_1PayingConnectedAcc"
+        return data.create()
+
+    @staticmethod
+    def transfer_data(destination, fetched_with, transfer_id=FAKE_TRANSFER["id"]):
+        data = deepcopy(FAKE_TRANSFER)
+        data.update(id=transfer_id, destination=destination, balance_transaction=None)
+        return stripe_sub5.Transfer.construct_from(
+            data, key="sk_test_fake", stripe_account=fetched_with
+        )
+
+    def test_fetched_through_destination_is_owned_by_platform(
+        self, platform_account, destination_account
+    ):
+        data = self.transfer_data(destination_account.id, destination_account.id)
+
+        assert Transfer._find_owner_account(data) == platform_account
+
+    def test_stored_with_destination_as_owner_is_repaired(
+        self, platform_account, destination_account
+    ):
+        Transfer.objects.create(
+            id=FAKE_TRANSFER["id"],
+            amount=1,
+            currency="usd",
+            destination=destination_account.id,
+            djstripe_owner_account=destination_account,
+        )
+        data = self.transfer_data(destination_account.id, destination_account.id)
+
+        assert Transfer._find_owner_account(data) == platform_account
+
+    def test_stored_with_another_owner_keeps_it(
+        self, destination_account, paying_account
+    ):
+        Transfer.objects.create(
+            id=FAKE_TRANSFER["id"],
+            amount=1,
+            currency="usd",
+            destination=destination_account.id,
+            djstripe_owner_account=paying_account,
+        )
+        data = self.transfer_data(destination_account.id, destination_account.id)
+
+        assert Transfer._find_owner_account(data) == paying_account
+
+    def test_fetched_through_another_account_is_owned_by_it(
+        self, destination_account, paying_account
+    ):
+        data = self.transfer_data(destination_account.id, paying_account.id)
+
+        assert Transfer._find_owner_account(data) == paying_account
+
+    def test_fetched_without_account_is_owned_by_platform(
+        self, platform_account, destination_account
+    ):
+        data = self.transfer_data(destination_account.id, None)
+
+        assert Transfer._find_owner_account(data) == platform_account
+
+    @patch.object(Transfer, "_attach_objects_post_save_hook")
+    def test_sync_through_destination_stores_platform_as_owner(
+        self, attach_objects_post_save_hook_mock, platform_account, destination_account
+    ):
+        data = self.transfer_data(destination_account.id, destination_account.id)
+
+        transfer = Transfer.sync_from_stripe_data(data)
+
+        assert transfer.djstripe_owner_account == platform_account
