@@ -679,6 +679,31 @@ class Charge(StripeModel):
         amount = get_friendly_currency_amount(self.amount, self.currency)
         return f"{amount} ({self.human_readable_status})"
 
+    @classmethod
+    def _manipulate_stripe_object_hook(cls, data):
+        """
+        Drop legacy Source ids (``src_...``) from ``payment_method``.
+
+        A Charge's ``payment_method`` can hold the id of a legacy Source instead
+        of a PaymentMethod. Syncing it through the ``PaymentMethod`` foreign key
+        calls ``GET /v1/payment_methods/src_...``, which Stripe refuses for
+        sources that are not attached to a customer ("A source must be attached
+        to a customer to be used as a `payment_method`"), aborting the whole sync.
+
+        Nothing is lost: the source is synced through ``Charge.source``
+        (``DjstripePaymentMethod``) and ``payment_method_details`` keeps the details.
+        """
+        data = super()._manipulate_stripe_object_hook(data)
+
+        payment_method = data.get("payment_method")
+        if isinstance(payment_method, dict):
+            payment_method = payment_method.get("id")
+        if isinstance(payment_method, str) and payment_method.startswith("src_"):
+            # copy instead of mutating the caller's Stripe object
+            data = {**data, "payment_method": None}
+
+        return data
+
     @property
     def fee(self):
         if self.balance_transaction:

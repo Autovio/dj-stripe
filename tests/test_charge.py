@@ -880,3 +880,75 @@ class ChargeTest(AssertStripeFksMixin, TestCase):
         self.assertTrue(bool(charge.pk))
         self.assertEqual(charge.amount, Decimal("999999999.99"))
         self.assertEqual(charge.balance_transaction.amount, 99999999999)
+
+    def test__manipulate_stripe_object_hook_drops_legacy_source_payment_method(self):
+        cases = [
+            ("src_fakefakefakefake0001", None),
+            ({"id": "src_fakefakefakefake0001", "object": "source"}, None),
+            ("pm_fakefakefakefake0001", "pm_fakefakefakefake0001"),
+            (None, None),
+        ]
+        for payment_method, expected in cases:
+            with self.subTest(payment_method=payment_method):
+                data = deepcopy(FAKE_CHARGE)
+                data["payment_method"] = payment_method
+
+                result = Charge._manipulate_stripe_object_hook(data)
+
+                self.assertEqual(result["payment_method"], expected)
+                # the caller's data is left alone
+                self.assertEqual(data["payment_method"], payment_method)
+
+    @patch("djstripe.models.Account.get_default_account", autospec=True)
+    @patch(
+        "stripe_sub5.BalanceTransaction.retrieve",
+        return_value=deepcopy(FAKE_BALANCE_TRANSACTION),
+        autospec=True,
+    )
+    @patch("stripe_sub5.Charge.retrieve", autospec=True)
+    @patch(
+        "stripe_sub5.Invoice.retrieve", return_value=deepcopy(FAKE_INVOICE), autospec=True
+    )
+    @patch(
+        "stripe_sub5.PaymentIntent.retrieve",
+        return_value=deepcopy(FAKE_PAYMENT_INTENT_I),
+        autospec=True,
+    )
+    @patch("stripe_sub5.PaymentMethod.retrieve", autospec=True)
+    @patch("stripe_sub5.Plan.retrieve", return_value=deepcopy(FAKE_PLAN), autospec=True)
+    @patch(
+        "stripe_sub5.Product.retrieve", return_value=deepcopy(FAKE_PRODUCT), autospec=True
+    )
+    @patch(
+        "stripe_sub5.Subscription.retrieve",
+        return_value=deepcopy(FAKE_SUBSCRIPTION),
+        autospec=True,
+    )
+    def test_sync_from_stripe_data_legacy_source_payment_method(
+        self,
+        subscription_retrieve_mock,
+        product_retrieve_mock,
+        plan_retrieve_mock,
+        paymentmethod_retrieve_mock,
+        payment_intent_retrieve_mock,
+        invoice_retrieve_mock,
+        charge_retrieve_mock,
+        balance_transaction_retrieve_mock,
+        default_account_mock,
+    ):
+        """
+        A Charge whose payment_method is a legacy Source (src_...) syncs without
+        fetching it from /v1/payment_methods, which Stripe refuses for sources
+        that are not attached to a customer.
+        """
+        default_account_mock.return_value = self.account
+
+        fake_charge_copy = deepcopy(FAKE_CHARGE)
+        fake_charge_copy["payment_method"] = "src_fakefakefakefake0001"
+
+        charge = Charge.sync_from_stripe_data(fake_charge_copy)
+
+        paymentmethod_retrieve_mock.assert_not_called()
+        self.assertIsNone(charge.payment_method)
+        self.assertEqual(self.customer.default_source.id, charge.source_id)
+        self.assertTrue(charge.payment_method_details["type"])
